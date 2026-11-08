@@ -55,6 +55,9 @@ export function createEngineHotSurfaceGlow(attachment: TransformNode, names: rea
   };
   try {
     for (const mesh of meshes) {
+      // An instance draws with its source mesh's material (Babylon ignores one
+      // set on the instance), so binding the source binds its instances.
+      if (mesh.isAnInstance) continue;
       const original = mesh.material;
       if (!original) continue;
       if (original instanceof MultiMaterial) {
@@ -82,21 +85,36 @@ export function createEngineHotSurfaceGlow(attachment: TransformNode, names: rea
     for (const { material } of clones.values()) material.dispose(false, false);
     for (const texture of ownedTextures) texture.dispose();
   }
+  const shown = (mesh: AbstractMesh): boolean => mesh.isEnabled() && mesh.isVisible && mesh.visibility > 0;
+  /** A bound mesh shows its material through itself and through any shown instance. */
+  const drawn = (mesh: AbstractMesh): boolean => shown(mesh) || (mesh instanceof Mesh && mesh.instances.some(shown));
   const compile = options.compile ?? (async (material: PBRMaterial, mesh: AbstractMesh) => {
     if (!(mesh instanceof Mesh)) throw new Error("Hot-surface preparation needs an authored mesh");
     // Shared geometry, kept hidden and discarded after compilation. Unlike
     // forceCompilationAsync's private polling, this wait can be cancelled.
-    const proxy = mesh.clone(`${mesh.name}-thermal-prepare`, null, true, false);
-    proxy.material = material;
-    proxy.isPickable = false;
-    proxy.setEnabled(false);
+    // A mesh with instances draws itself and its visible instances in one
+    // instanced draw, a shader variant of its own, and itself alone when none
+    // is visible: the second proxy's hidden instance makes the readiness check
+    // compile that variant too.
+    const proxies = (mesh.instances.length > 0 ? [false, true] : [false]).map(instanced => {
+      const proxy = mesh.clone(`${mesh.name}-thermal-prepare${instanced ? "-instanced" : ""}`, null, true, false);
+      proxy.material = material;
+      proxy.isPickable = false;
+      proxy.setEnabled(false);
+      if (instanced) {
+        const instance = proxy.createInstance(`${proxy.name}-instance`);
+        instance.isPickable = false;
+        instance.setEnabled(false);
+      }
+      return proxy;
+    });
     try {
-      await whenMeshesReady([proxy], { signal: controller.signal });
-      for (const subMesh of proxy.subMeshes ?? []) {
+      await whenMeshesReady(proxies, { signal: controller.signal });
+      for (const subMesh of proxies.flatMap(proxy => proxy.subMeshes ?? [])) {
         const reason = subMesh.effect?.getCompilationError();
         if (reason) throw new Error(`Hot engine surface shader failed: ${reason}`);
       }
-    } finally { proxy.dispose(false, false); }
+    } finally { for (const proxy of proxies) proxy.dispose(false, false); }
   });
   const preparation = Promise.all([...clones.values()].flatMap(({ material, meshes }) =>
     [...meshes].map(mesh => compile(material, mesh)))).then(() => { prepared = true; });
@@ -120,7 +138,7 @@ export function createEngineHotSurfaceGlow(attachment: TransformNode, names: rea
         material.specularIntensity = enabled ? specular : 0;
         material.ambientColor.copyFrom(enabled ? ambient : Color3.Black());
       }
-      return replacements.some(({ mesh }) => mesh.isEnabled() && mesh.isVisible && mesh.visibility > 0);
+      return replacements.some(({ mesh }) => drawn(mesh));
     },
     /** Returns whether the visible hardware's emission changed. */
     update(temperatureKelvin: number | undefined, visible: boolean, amplitude: number,
@@ -160,8 +178,7 @@ export function createEngineHotSurfaceGlow(attachment: TransformNode, names: rea
     dispose(): boolean {
       if (disposed) return false;
       const removedVisibleEmission = active && (!reflectionEnabled || (lastEmission !== "" && lastEmission !== "0/0/0"))
-        && replacements.some(({ mesh, replacement }) => !mesh.isDisposed() && mesh.material === replacement
-          && mesh.isEnabled() && mesh.isVisible && mesh.visibility > 0);
+        && replacements.some(({ mesh, replacement }) => !mesh.isDisposed() && mesh.material === replacement && drawn(mesh));
       disposed = true;
       controller.abort();
       cancel();

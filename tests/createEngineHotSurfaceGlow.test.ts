@@ -1,9 +1,10 @@
-import { Color3, MeshBuilder, MultiMaterial, NullEngine, PBRMaterial, Scene, TransformNode } from "@babylonjs/core";
+import { Color3, Mesh, MeshBuilder, MultiMaterial, NullEngine, PBRMaterial, Scene, TransformNode, type AbstractMesh } from "@babylonjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEngineHotSurfaceGlow } from "../src/createEngineHotSurfaceGlow";
 import type { EngineExhaustOpticalProfile } from "../src/engineExhaustProfiles";
 
-vi.mock("foss-earth/runtime", () => ({ whenMeshesReady: async () => {} }));
+const { whenMeshesReady } = vi.hoisted(() => ({ whenMeshesReady: vi.fn(async (_meshes: AbstractMesh[]) => {}) }));
+vi.mock("foss-earth/runtime", () => ({ whenMeshesReady }));
 const engines: NullEngine[] = [];
 afterEach(() => { for (const engine of engines.splice(0)) engine.dispose(); });
 const profile: EngineExhaustOpticalProfile = {
@@ -44,6 +45,40 @@ describe("declared engine hot hardware", () => {
     expect(second.material).not.toBe(t.material);
     handle.dispose();
   });
+  it("binds instanced parts through their source and prepares the source's instanced shader too", async () => {
+    const t = fixture();
+    const instance = t.liner.createInstance("liner-02"); instance.parent = t.nozzle;
+    const seam = vi.fn(async () => {});
+    const seamed = createEngineHotSurfaceGlow(t.nozzle, ["dark-metal"], profile, { compile: seam });
+    await seamed.ready; seamed.dispose();
+    expect(seam).toHaveBeenCalledTimes(1);
+    expect(seam).toHaveBeenCalledWith(expect.anything(), t.liner);
+    // The production preparation: one hidden proxy for the mesh drawn alone and
+    // one, with a hidden instance, for the instanced draw.
+    const proxies: { material: unknown; enabled: boolean; instances: boolean[] }[][] = [];
+    whenMeshesReady.mockImplementationOnce(async meshes => {
+      proxies.push(meshes.map(mesh => ({ material: mesh.material, enabled: mesh.isEnabled(),
+        instances: (mesh as Mesh).instances.map(proxyInstance => proxyInstance.isEnabled()) })));
+    });
+    const warn = vi.spyOn(console, "warn");
+    const meshCount = t.scene.meshes.length;
+    const handle = createEngineHotSurfaceGlow(t.nozzle, ["dark-metal"], profile);
+    await handle.ready; handle.activate();
+    const hot = t.liner.material;
+    expect(hot).not.toBe(t.material);
+    expect(instance.material).toBe(hot);
+    expect(proxies).toEqual([[{ material: hot, enabled: false, instances: [] }, { material: hot, enabled: false, instances: [false] }]]);
+    expect(t.scene.meshes).toHaveLength(meshCount);
+    handle.update(1100, true, 1, 1000);
+    // Shown only through its instance, the source's binding still shows.
+    t.liner.isVisible = false;
+    expect(handle.dispose()).toBe(true);
+    expect(t.liner.material).toBe(t.material);
+    expect(instance.material).toBe(t.material);
+    expect(warn.mock.calls.flat().join(" ")).not.toContain("instanced mesh");
+    warn.mockRestore();
+  });
+
   it("glows without AB while preserving shared airframe shading and every geometry buffer", async () => {
     const t = fixture(); const geometry = t.liner.geometry; const meshCount = t.scene.meshes.length;
     const original = t.liner.material;
