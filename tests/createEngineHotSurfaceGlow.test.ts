@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEngineHotSurfaceGlow } from "../src/createEngineHotSurfaceGlow";
 import type { EngineExhaustOpticalProfile } from "../src/engineExhaustProfiles";
 
-const { whenMeshesReady } = vi.hoisted(() => ({ whenMeshesReady: vi.fn(async (_meshes: AbstractMesh[]) => {}) }));
+const { whenMeshesReady } = vi.hoisted(() => ({ whenMeshesReady: vi.fn<(meshes: AbstractMesh[]) => Promise<void>>(async () => {}) }));
 vi.mock("foss-earth/runtime", () => ({ whenMeshesReady }));
 const engines: NullEngine[] = [];
 afterEach(() => { for (const engine of engines.splice(0)) engine.dispose(); });
