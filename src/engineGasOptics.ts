@@ -364,9 +364,17 @@ function sampleGasSpatialBasisInto(data: EngineGasSpatialData, axialRadii: numbe
   const x = axialRadii / data.axialRadiusRange[1] * (data.width - 1), y = radialFraction * (data.height - 1);
   const x0 = Math.floor(x), x1 = Math.min(data.width - 1, x0 + 1), y0 = Math.floor(y), y1 = Math.min(data.height - 1, y0 + 1);
   const fx = x - x0, fy = y - y0;
-  for (let c = 0; c < 4; c++) result[c] = (1 - fy) * ((1 - fx) * data.basisSamples[y0 * data.width + x0][c]
-    + fx * data.basisSamples[y0 * data.width + x1][c])
-    + fy * ((1 - fx) * data.basisSamples[y1 * data.width + x0][c] + fx * data.basisSamples[y1 * data.width + x1][c]);
+  interpolateGasSpatialCell(data, x0, x1, y0, y1, fx, fy, result);
+}
+
+/** The same bilinear sum for a cell whose axes have already been located. */
+function interpolateGasSpatialCell(data: EngineGasSpatialData, x0: number, x1: number, y0: number, y1: number,
+  fx: number, fy: number, result: number[]): void {
+  const a = data.basisSamples[y0 * data.width + x0], b = data.basisSamples[y0 * data.width + x1];
+  const c = data.basisSamples[y1 * data.width + x0], d = data.basisSamples[y1 * data.width + x1];
+  const keepX = 1 - fx, keepY = 1 - fy;
+  for (let channel = 0; channel < 4; channel++) result[channel] = keepY * (keepX * a[channel] + fx * b[channel])
+    + fy * (keepX * c[channel] + fx * d[channel]);
 }
 
 /** Integral of a piecewise-linear nodal hat times coordinate^power on [0,1]. */
@@ -544,12 +552,24 @@ function evaluateSpatialGasOptics(data: EngineGasOpticalData, input: EngineGasOp
   const reactionDomainResolved = domain.axialDistanceRangeMeters[0] + reactionLength + axialStep <= 0;
   const kernelIntegral = (u: number) => u / 2 - Math.sin(2 * Math.PI * u) / (4 * Math.PI);
   const halfReactionCell = reactionLength > 0 ? 0.5 * axialStep / reactionLength : 0;
-  const distances = new Float64Array(width), unmixedFractions = new Float64Array(width);
+  const unmixedFractions = new Float64Array(width);
   const chAxialWeights = new Float64Array(width), chAxialWidths = new Float64Array(width);
+  // Each column samples the same axial cell in every row. Locate it once,
+  // without changing the divisions or interpolation fractions of a node.
+  const axialCells = new Float64Array(width * 3);
   const [start, end] = domain.axialDistanceRangeMeters;
   for (let x = 0; x < width; x++) {
     const distance = start + x / (width - 1) * (end - start);
-    distances[x] = distance;
+    const axialRadii = Math.max(0, distance) / input.radiusMeters;
+    const cell = x * 3;
+    if (!Number.isFinite(axialRadii) || axialRadii < 0 || axialRadii > spatial.axialRadiusRange[1]) axialCells[cell] = -1;
+    else {
+      const position = axialRadii / spatial.axialRadiusRange[1] * (spatial.width - 1);
+      const lower = Math.floor(position);
+      axialCells[cell] = lower;
+      axialCells[cell + 1] = Math.min(spatial.width - 1, lower + 1);
+      axialCells[cell + 2] = position - lower;
+    }
     if (parcelActive) unmixedFractions[x] = Math.exp(-Math.max(0, distance) / parcelData!.varianceMixingLengthMeters);
     const progress = reactionLength > 0 ? (distance - start) / reactionLength : -1;
     const lo = Math.max(0, progress - halfReactionCell), hi = Math.min(1, progress + halfReactionCell);
@@ -562,47 +582,66 @@ function evaluateSpatialGasOptics(data: EngineGasOpticalData, input: EngineGasOp
   // storage, so a later update cannot mutate retained diagnostics or textures.
   const basis = [0, 0, 0, 0], coldXyz = [0, 0, 0], hotXyz = [0, 0, 0];
   const emissionTable = data.particleSpectrum?.xyz ?? spatial.blackbodyXyz;
+  let lastColdKelvin: number | undefined, lastHotKelvin: number | undefined;
   let emittingVolumeM3 = 0, particlePowerPerAbsorption = 0, chBasisVolume = 0, c2BasisVolume = 0;
-  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
-    const index = y * width + x, weight = volumeWeightsM3[index];
-    const distance = distances[x];
-    // Upstream is a homogeneous continuation of the exit boundary hypothesis,
-    // not a new augmentor chemistry or thermodynamic solution.
-    sampleGasSpatialBasisInto(spatial, Math.max(0, distance) / input.radiusMeters, y / (height - 1), basis);
-    const kelvin = ambient + (sourceBoundaryTemperatureKelvin - ambient) * basis[0];
-    particleTemperatureKelvin[index] = kelvin;
-    // Mixed/static temperatures below the cold table remain physically cold;
-    // their negligible visible tail is zero, never normalized or rejected hot.
-    const cold = ambient + ((upstream ?? sourceBoundaryTemperatureKelvin) - ambient) * basis[0];
-    const hot = ambient + ((parcel?.productTemperatureKelvin ?? sourceBoundaryTemperatureKelvin) - ambient) * basis[0];
-    const pdf = parcelActive ? engineReactionTemperaturePdf(kelvin, cold, hot, unmixedFractions[x]) : undefined;
-    const hotFraction = pdf?.hotVolumeFraction ?? 0;
-    const coldK = pdf?.coldKelvin ?? kelvin, hotK = pdf?.hotKelvin ?? kelvin;
-    interpolateAbsoluteEmissionInto(emissionTable, coldK, coldXyz);
-    if (hotFraction > 0) interpolateAbsoluteEmissionInto(emissionTable, hotK, hotXyz);
-    else { hotXyz[0] = coldXyz[0]; hotXyz[1] = coldXyz[1]; hotXyz[2] = coldXyz[2]; }
-    const xyzX = coldXyz[0] * (1 - hotFraction) + hotXyz[0] * hotFraction;
-    const xyzY = coldXyz[1] * (1 - hotFraction) + hotXyz[1] * hotFraction;
-    const xyzZ = coldXyz[2] * (1 - hotFraction) + hotXyz[2] * hotFraction;
-    particlePhotopicYCdPerM3[index] = basis[1] * xyzY;
-    particleSourceRgbCdPerM3[index * 3] = basis[1] * (3.2404542 * xyzX - 1.5371385 * xyzY - 0.4985314 * xyzZ);
-    particleSourceRgbCdPerM3[index * 3 + 1] = basis[1] * (-0.969266 * xyzX + 1.8760108 * xyzY + 0.041556 * xyzZ);
-    particleSourceRgbCdPerM3[index * 3 + 2] = basis[1] * (0.0556434 * xyzX - 0.2040259 * xyzY + 1.0572252 * xyzZ);
-    // Extinction remains the reference-wavelength scalar approximation. The
-    // spectral emissivity is integrated offline, independently of display RGB.
-    rgba[index * 4 + 3] = basis[1];
-    particlePowerDensityWPerM3[index] = 4 * sigma * basis[1]
-      * ((1 - hotFraction) * coldK ** 4 * particlePlanckMeanRatio(data, coldK)
-        + (hotFraction > 0 ? hotFraction * hotK ** 4 * particlePlanckMeanRatio(data, hotK) : 0));
-    // CH(A) is produced in the augmentor, not carried metres downstream as an
-    // excited molecule. The parcel yield fixes integrated watts; this declared
-    // unresolved reaction-zone geometry distributes them inside the hardware.
-    const chWeight = chAxialWidths[x] > 0 ? basis[1] * chAxialWeights[x] / chAxialWidths[x] : 0;
-    chPowerDensityWPerM3[index] = parcelData ? chWeight : basis[2];
-    c2PowerDensityWPerM3[index] = basis[3];
-    emittingVolumeM3 += weight;
-    particlePowerPerAbsorption += weight * particlePowerDensityWPerM3[index];
-    chBasisVolume += weight * chPowerDensityWPerM3[index]; c2BasisVolume += weight * basis[3];
+  for (let y = 0; y < height; y++) {
+    const radialPosition = y / (height - 1) * (spatial.height - 1);
+    const y0 = Math.floor(radialPosition), y1 = Math.min(spatial.height - 1, y0 + 1), fy = radialPosition - y0;
+    for (let x = 0; x < width; x++) {
+      const index = y * width + x, weight = volumeWeightsM3[index];
+      // Upstream is a homogeneous continuation of the exit boundary hypothesis,
+      // not a new augmentor chemistry or thermodynamic solution.
+      const cell = x * 3;
+      if (axialCells[cell] < 0) basis[0] = basis[1] = basis[2] = basis[3] = 0;
+      else interpolateGasSpatialCell(spatial, axialCells[cell], axialCells[cell + 1], y0, y1, axialCells[cell + 2], fy, basis);
+      const kelvin = ambient + (sourceBoundaryTemperatureKelvin - ambient) * basis[0];
+      particleTemperatureKelvin[index] = kelvin;
+      // Mixed/static temperatures below the cold table remain physically cold;
+      // their negligible visible tail is zero, never normalized or rejected hot.
+      const cold = ambient + ((upstream ?? sourceBoundaryTemperatureKelvin) - ambient) * basis[0];
+      const hot = ambient + ((parcel?.productTemperatureKelvin ?? sourceBoundaryTemperatureKelvin) - ambient) * basis[0];
+      const pdf = parcelActive ? engineReactionTemperaturePdf(kelvin, cold, hot, unmixedFractions[x]) : undefined;
+      const hotFraction = pdf?.hotVolumeFraction ?? 0;
+      const coldK = pdf?.coldKelvin ?? kelvin, hotK = pdf?.hotKelvin ?? kelvin;
+      // Adjacent nodes can have identical source temperatures (the upstream
+      // continuation, or the cold exterior). Reuse only the exact last sample
+      // of this immutable table, never a quantized temperature or field.
+      if (!Object.is(lastColdKelvin, coldK)) {
+        interpolateAbsoluteEmissionInto(emissionTable, coldK, coldXyz);
+        lastColdKelvin = coldK;
+      }
+      if (hotFraction > 0) {
+        if (!Object.is(lastHotKelvin, hotK)) {
+          interpolateAbsoluteEmissionInto(emissionTable, hotK, hotXyz);
+          lastHotKelvin = hotK;
+        }
+      } else {
+        hotXyz[0] = coldXyz[0]; hotXyz[1] = coldXyz[1]; hotXyz[2] = coldXyz[2];
+        lastHotKelvin = coldK;
+      }
+      const xyzX = coldXyz[0] * (1 - hotFraction) + hotXyz[0] * hotFraction;
+      const xyzY = coldXyz[1] * (1 - hotFraction) + hotXyz[1] * hotFraction;
+      const xyzZ = coldXyz[2] * (1 - hotFraction) + hotXyz[2] * hotFraction;
+      particlePhotopicYCdPerM3[index] = basis[1] * xyzY;
+      particleSourceRgbCdPerM3[index * 3] = basis[1] * (3.2404542 * xyzX - 1.5371385 * xyzY - 0.4985314 * xyzZ);
+      particleSourceRgbCdPerM3[index * 3 + 1] = basis[1] * (-0.969266 * xyzX + 1.8760108 * xyzY + 0.041556 * xyzZ);
+      particleSourceRgbCdPerM3[index * 3 + 2] = basis[1] * (0.0556434 * xyzX - 0.2040259 * xyzY + 1.0572252 * xyzZ);
+      // Extinction remains the reference-wavelength scalar approximation. The
+      // spectral emissivity is integrated offline, independently of display RGB.
+      rgba[index * 4 + 3] = basis[1];
+      particlePowerDensityWPerM3[index] = 4 * sigma * basis[1]
+        * ((1 - hotFraction) * coldK ** 4 * particlePlanckMeanRatio(data, coldK)
+          + (hotFraction > 0 ? hotFraction * hotK ** 4 * particlePlanckMeanRatio(data, hotK) : 0));
+      // CH(A) is produced in the augmentor, not carried metres downstream as an
+      // excited molecule. The parcel yield fixes integrated watts; this declared
+      // unresolved reaction-zone geometry distributes them inside the hardware.
+      const chWeight = chAxialWidths[x] > 0 ? basis[1] * chAxialWeights[x] / chAxialWidths[x] : 0;
+      chPowerDensityWPerM3[index] = parcelData ? chWeight : basis[2];
+      c2PowerDensityWPerM3[index] = basis[3];
+      emittingVolumeM3 += weight;
+      particlePowerPerAbsorption += weight * particlePowerDensityWPerM3[index];
+      chBasisVolume += weight * chPowerDensityWPerM3[index]; c2BasisVolume += weight * basis[3];
+    }
   }
   const fuelPowerW = input.fuelFlowKgPerSecond! * data.fuelHeatingValueJPerKg;
   // Four Float32 ulps of headroom keep shader storage rounding inside the
