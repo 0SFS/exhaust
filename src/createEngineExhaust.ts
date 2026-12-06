@@ -68,6 +68,12 @@ export interface EngineExhaustState {
   ambientTemperatureKelvin?: number;
   /** Native clock supplied by the owner; a steady baked plume has no independent timer. */
   simulationTimeSeconds: number;
+  /** Visual-only scaling for the optional smoke/contrail trail emitter. */
+  smokeEmissionMultiplier?: number;
+  /** Visual-only trail opacity multiplier, independent of formation. */
+  smokeOpacityMultiplier?: number;
+  /** Visual-only trail lifetime override, in seconds. */
+  smokeLifetimeSeconds?: number;
 }
 
 export interface EngineExhaustOptions {

@@ -238,9 +238,9 @@ export function createEngineSmoke(scene: Scene, options: EngineSmokeOptions): En
     if (!finiteState || options.attachment.isDisposed()
       || !settings.enabled || capacity === 0) { reset(); return; }
     const time = state!.simulationTimeSeconds;
-    const lifetime = bound(settings.lifetimeSeconds, 0.1, 10);
-    const opacity = bound(settings.opacity, 0, 1);
-    const rate = bound(settings.emissionPerSecond, 0, 128);
+    const lifetime = bound(Math.max(settings.lifetimeSeconds, state!.smokeLifetimeSeconds ?? 0), 0.1, 30);
+    const opacity = bound(settings.opacity * bound(state!.smokeOpacityMultiplier ?? 1, 0, 2), 0, 1);
+    const rate = bound(settings.emissionPerSecond * bound(state!.smokeEmissionMultiplier ?? 1, 0, 1), 0, 128);
     const distance = bound(settings.maxDistanceMeters, 1, 20_000);
     const attachmentWorld = options.attachment.computeWorldMatrix(true);
     Vector3.TransformCoordinatesFromFloatsToRef(...options.exitPosition, attachmentWorld, exit);

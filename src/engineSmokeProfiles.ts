@@ -23,6 +23,14 @@ const profiles: ReadonlyMap<string, EngineSmokeProfile> = new Map([
     initialRadiusMeters: 0.12, finalRadiusMeters: 0.7,
     exitSpeedMetersPerSecond: 5, colorLinear: [0.3, 0.3, 0.3],
   }],
+  ["aircraft-contrail-v1", {
+    id: "aircraft-contrail-v1",
+    textureUrl: new URL("./generated/engine-smoke-flipbook.png", import.meta.url).href,
+    provenanceUrl: new URL("./generated/engine-smoke-flipbook.manifest.json", import.meta.url).href,
+    width: 128, height: 128, columns: 4, rows: 4,
+    initialRadiusMeters: 0.28, finalRadiusMeters: 1.8,
+    exitSpeedMetersPerSecond: 25, colorLinear: [0.88, 0.92, 1],
+  }],
 ]);
 
 export function getEngineSmokeProfile(id: string): EngineSmokeProfile | undefined {
